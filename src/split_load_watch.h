@@ -65,4 +65,66 @@ inline bool is_level_command(const char *line) {
     return false;
 }
 
+// Extracts the short map name ("maps/la_hub_1.bsp" -> "la_hub_1") that GameUI.dll looks up in
+// vdata/system/mapnames.txt when preloading the location name for a manual save.
+inline bool extract_map_short_name(const char *level, char *out, unsigned int cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!level || !*level) return false;
+    const char *p = level;
+    // Strip optional leading "maps/" or "maps\" (case-insensitive)
+    if ((p[0] == 'm' || p[0] == 'M') && (p[1] == 'a' || p[1] == 'A') &&
+        (p[2] == 'p' || p[2] == 'P') && (p[3] == 's' || p[3] == 'S') &&
+        (p[4] == '/' || p[4] == '\\')) {
+        p += 5;
+    }
+    unsigned int len = 0;
+    while (p[len] != '\0') ++len;
+    // Strip optional trailing ".bsp" (case-insensitive)
+    if (len >= 4 && p[len - 4] == '.' &&
+        (p[len - 3] == 'b' || p[len - 3] == 'B') &&
+        (p[len - 2] == 's' || p[len - 2] == 'S') &&
+        (p[len - 1] == 'p' || p[len - 1] == 'P')) {
+        len -= 4;
+    }
+    if (len == 0) return false;
+    if (len >= cap) len = cap - 1;
+    for (unsigned int i = 0; i < len; ++i) out[i] = p[i];
+    out[len] = '\0';
+    return true;
+}
+
+// Parses a standalone "-memx_out <decimal handle>" argument from the server command line.
+inline bool parse_memx_out_handle(const char *cmdline, unsigned long *out_val) {
+    if (!cmdline || !out_val) return false;
+    const char *p = cmdline;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        const char *tok = p;
+        bool in_quotes = false;
+        while (*p && (in_quotes || (*p != ' ' && *p != '\t'))) {
+            if (*p == '"') in_quotes = !in_quotes;
+            ++p;
+        }
+        if ((p - tok) == 9 &&
+            tok[0] == '-' && tok[1] == 'm' && tok[2] == 'e' && tok[3] == 'm' &&
+            tok[4] == 'x' && tok[5] == '_' && tok[6] == 'o' && tok[7] == 'u' && tok[8] == 't') {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p < '0' || *p > '9') return false;
+            unsigned long v = 0;
+            while (*p >= '0' && *p <= '9') {
+                unsigned long d = (unsigned long)(*p - '0');
+                if (v > (0xFFFFFFFFul - d) / 10ul) return false;
+                v = v * 10ul + d;
+                ++p;
+            }
+            if ((*p != '\0' && *p != ' ' && *p != '\t') || v == 0) return false;
+            *out_val = v;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace memx

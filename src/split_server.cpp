@@ -53,12 +53,24 @@ bool server_mode() {
         s_server_checked = true;
         const char *cl = GetCommandLineA();
         s_server = strstr(cl, "-memx_server") != nullptr;
-        // our own copy of stdout (the game reads status and console lines from it): the original handle
-        // does not stay valid in the game's process
-        HANDLE so = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (s_server && so && so != INVALID_HANDLE_VALUE &&
-            !DuplicateHandle(GetCurrentProcess(), so, GetCurrentProcess(), &s_stdout, 0, FALSE, DUPLICATE_SAME_ACCESS))
-            s_stdout = nullptr;
+        // Take a private copy of the status pipe handed to us via -memx_out (with fallback to
+        // STD_OUTPUT_HANDLE for manual standalone launches). Keeping the status pipe off
+        // STD_OUTPUT_HANDLE/STD_ERROR_HANDLE prevents DLL CRTs (notably FileSystem_Stdio.dll's
+        // CBaseFileSystem::Warning printf) from writing to or blocking on the protocol pipe, or
+        // caching an original stdout handle that is later closed and recycled.
+        if (s_server) {
+            HANDLE raw_out = nullptr;
+            unsigned long out_hv = 0;
+            bool from_arg = parse_memx_out_handle(cl, &out_hv);
+            if (from_arg) raw_out = (HANDLE)(uintptr_t)out_hv;
+            else raw_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if (raw_out && raw_out != INVALID_HANDLE_VALUE &&
+                DuplicateHandle(GetCurrentProcess(), raw_out, GetCurrentProcess(), &s_stdout, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                if (from_arg) CloseHandle(raw_out);
+            } else {
+                s_stdout = nullptr;
+            }
+        }
         if (const char *p = strstr(cl, "-memx_pipe ")) {
             p += 11;
             while (*p == ' ') ++p;
@@ -1888,6 +1900,24 @@ static void install_console_tap(HMODULE engine) {
     if (redirect_call(engine, 0x3F2E3, 0xFA380, (void *)console_tap, "Con_Printf console copy")) apply_patch(engine, kConsoleAlways);
 }
 
+// FileSystem_Stdio.dll CBaseFileSystem::Warning (+0x4C10) calls its own static CRT printf(OutputString)
+// at +0x4C55 right before invoking m_pWarningFunc(OutputString) (+0x4C6C). Its CRT caches STD_OUTPUT_HANDLE
+// at DLL load; if that handle is closed and recycled (e.g. for our command pipe), overflowing its 4 KB
+// buffer during SaveGame_RotateQuick ("Unable to remove/rename...") deadlocks the server main thread inside
+// WriteFile. NOP the redundant printf call (add esp, 14h at +0x4C60 cleans up the pushed argument, and eax
+// is immediately overwritten at +0x4C5A); m_pWarningFunc still forwards warnings through engine.dll.
+static void patch_filesystem_warning_printf() {
+    HMODULE fs = GetModuleHandleW(L"FileSystem_Stdio.dll");
+    if (!fs) return;
+    static const CodePatch kFsWarningNoPrintf = {
+        0x4C50,
+        {0x8D, 0x4C, 0x24, 0x14, 0x51, 0xE8, 0x3B, 0xA1, 0x00, 0x00, 0x8B, 0x86, 0xAC, 0x00, 0x00, 0x00},
+        {0x8D, 0x4C, 0x24, 0x14, 0x51, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8B, 0x86, 0xAC, 0x00, 0x00, 0x00},
+        16,
+        "server: FileSystem_Stdio warning printf disabled"};
+    apply_patch(fs, kFsWarningNoPrintf);
+}
+
 void on_engine_mapped(HMODULE engine) {
     if (server_mode() || g_settings.console_log) install_console_tap(engine);
     if (!server_mode()) {
@@ -2029,6 +2059,7 @@ void on_engine_mapped(HMODULE engine) {
     check_load_watch(engine);
     check_server_pause_addrs(engine);
     init_changelevel_guard(engine);
+    patch_filesystem_warning_printf();
     install_message_box_guard();
     install_display_settings_guard();
     static bool veh;

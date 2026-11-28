@@ -9,6 +9,7 @@
 // it is not already on its way. If the server process cannot be started, the commands run locally as before.
 #include "common.h"
 #include "split_ironsights.h"
+#include "split_load_watch.h"
 #include "split_move_smooth.h"
 #include "split_player_interp.h"
 #include <atomic>
@@ -136,6 +137,8 @@ static std::unordered_set<std::string> s_sent_cmd_set; // command names already 
 static bool s_ready_for_connect;                // memx:ready arrived; uncap connect frames until cls_state != 2
 static bool s_preload_ok;                       // split_free_world hook verified and installed
 static bool s_pause_addrs_ok;                   // engine.dll cl.paused / v_pause_count / setpause_count / v_paused_flag verified
+static bool s_mapname_ok;                       // engine.dll gpGlobals->mapname (0x212AF2F0) and cl.levelname (0x20315BB0) verified
+static char s_split_mapname[64];                // short map name pointed to by gpGlobals->mapname for GameUI manual save prefill
 static volatile bool s_split_fallback;          // permanent fallback to single player after restart limit
 static int s_restarts;                          // server restarts since last long healthy period
 static DWORD s_healthy_since;                   // GetTickCount() when current healthy server play began
@@ -595,28 +598,32 @@ static bool start_server() {
     char game[MAX_PATH];
     game_dir_arg(game, sizeof(game));
     wchar_t cmd[2048];
-    // -game unquoted: the engine keeps quotes as part of the folder name. +ip 127.0.0.1: the server's
-    // socket is reachable from this PC only.
-    _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" -memx_server -memx_pipe %S -port %d -maxplayers 1 -novid%s%S +ip 127.0.0.1",
-                 exe, pipe_arg, s_port, game[0] ? L" -game " : L"", game);
-
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE out_read = nullptr, out_write = nullptr;
     if (!CreatePipe(&out_read, &out_write, &sa, 1 << 16)) return false;
     SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    if (nul == INVALID_HANDLE_VALUE) {
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul_in == INVALID_HANDLE_VALUE || nul_out == INVALID_HANDLE_VALUE) {
+        if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+        if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
         CloseHandle(out_read);
         CloseHandle(out_write);
         return false;
     }
 
-    // the server inherits these two handles and nothing else
+    // -game unquoted: the engine keeps quotes as part of the folder name. +ip 127.0.0.1: the server's
+    // socket is reachable from this PC only. -memx_out hands the status pipe separately from stdio so
+    // server DLL CRTs (e.g. FileSystem_Stdio.dll's printf) only ever see NUL on stdout/stderr.
+    _snwprintf_s(cmd, _countof(cmd), _TRUNCATE, L"\"%s\" -memx_server -memx_pipe %S -memx_out %lu -port %d -maxplayers 1 -novid%s%S +ip 127.0.0.1",
+                 exe, pipe_arg, (unsigned long)(uintptr_t)out_write, s_port, game[0] ? L" -game " : L"", game);
+
+    // the server inherits these three handles and nothing else
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
     std::vector<BYTE> attr_buf(attr_size);
     auto attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attr_buf.data();
-    HANDLE inherit[2] = {out_write, nul};
+    HANDLE inherit[3] = {out_write, nul_in, nul_out};
     BOOL ok = FALSE;
     DWORD create_err = 0;
     PROCESS_INFORMATION pi = {};
@@ -625,9 +632,9 @@ static bool start_server() {
             STARTUPINFOEXW si = {};
             si.StartupInfo.cb = sizeof(si);
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            si.StartupInfo.hStdInput = nul;
-            si.StartupInfo.hStdOutput = out_write;
-            si.StartupInfo.hStdError = out_write;
+            si.StartupInfo.hStdInput = nul_in;
+            si.StartupInfo.hStdOutput = nul_out;
+            si.StartupInfo.hStdError = nul_out;
             si.lpAttributeList = attrs;
             wchar_t dir[MAX_PATH];
             GetCurrentDirectoryW(MAX_PATH, dir);
@@ -642,7 +649,8 @@ static bool start_server() {
         create_err = GetLastError();
     }
     CloseHandle(out_write);
-    CloseHandle(nul);
+    CloseHandle(nul_in);
+    CloseHandle(nul_out);
     if (!ok) {
         log("split: could not start the server process (error %lu); the game runs its server itself", create_err);
         CloseHandle(out_read);
@@ -1194,9 +1202,11 @@ static void forward_in_game(const char *verb) {
 static void split_changelevel() { forward_in_game("changelevel"); }
 static void split_reload() { forward_in_game("reload"); }
 static void split_restart() { forward_in_game("restart"); }
+static void sync_split_mapname();
 static void split_disconnect() {
     if (!*(volatile int *)kSvActive) close_dialog_window();
     s_want_game = false;
+    sync_split_mapname();
     s_ready_for_connect = false;
     s_preloaded_map.clear();
     EnterCriticalSection(&s_cs);
@@ -1890,9 +1900,35 @@ static bool local_player_ready() {
     return *(void *volatile *)((BYTE *)cl + 0x4A0D50) != nullptr;
 }
 
+// GameUI.dll's CSaveGameDialog reads gpGlobals->mapname (engine.dll 0x212AF2F0, passed as
+// &g_ServerGlobalVariables to GameUI::Initialize at 0x2010C08A) and looks it up in
+// vdata/system/mapnames.txt to preload the location name for manual saves. In single player
+// SV_SpawnServer (0x200F5E1A) sets it from sv.name; in split mode the client process never runs
+// SV_SpawnServer, so keep it synced from cl.levelname (0x20315BB0) while on the split server.
+static void sync_split_mapname() {
+    if (!s_mapname_ok || *(volatile int *)kSvActive) return;
+    auto *slot = (const char *volatile *)0x212AF2F0;
+    if (s_want_game && *(volatile int *)kClsState >= 3) {
+        char raw[48];
+        const char *src = (const char *)0x20315BB0;
+        size_t len = strnlen(src, 40);
+        memcpy(raw, src, len);
+        raw[len] = '\0';
+        char next[64];
+        if (extract_map_short_name(raw, next, (unsigned int)sizeof(next))) {
+            if (strcmp(s_split_mapname, next) != 0) memcpy(s_split_mapname, next, strlen(next) + 1);
+            if (*slot != s_split_mapname) *slot = s_split_mapname;
+            return;
+        }
+    }
+    if (*slot == s_split_mapname) *slot = nullptr;
+    s_split_mapname[0] = '\0';
+}
+
 // ---- once per engine frame (menu and in game), on the main thread (Host_RunFrame's Cbuf_Execute) ----
 static void __cdecl client_frame() {
     s_frame_seen = true;
+    sync_split_mapname();
     // Advance monotonic, pause-aware, hitch-clamped render clock for continuous NPC interpolation.
     if (!*(volatile int *)0x20314874) {
         double dt = *(volatile double *)0x20B42978;
@@ -2351,6 +2387,16 @@ void install_split_client(HMODULE engine) {
                            memcmp((const BYTE *)engine + 0x918A9, kVPauseCount, sizeof(kVPauseCount)) == 0 &&
                            memcmp((const BYTE *)engine + 0x918BB, kVPauseFlag, sizeof(kVPauseFlag)) == 0 &&
                            memcmp((const BYTE *)engine + 0x9199B, kSetPauseCount, sizeof(kSetPauseCount)) == 0;
+        static const BYTE kGetLevelNameMov[] = {0xB8, 0xB0, 0x5B, 0x31, 0x20};
+        static const BYTE kSvMapnameWrite[] = {0x89, 0x15, 0xF0, 0xF2, 0x2A, 0x21};
+        static const BYTE kGameUiGlobalsPush[] = {0x68, 0xCC, 0xF2, 0x2A, 0x21};
+        s_mapname_ok = in_module_image(engine, 0x1B842, sizeof(kGetLevelNameMov)) &&
+                       in_module_image(engine, 0xF5E1A, sizeof(kSvMapnameWrite)) &&
+                       in_module_image(engine, 0x10C08A, sizeof(kGameUiGlobalsPush)) &&
+                       memcmp((const BYTE *)engine + 0x1B842, kGetLevelNameMov, sizeof(kGetLevelNameMov)) == 0 &&
+                       memcmp((const BYTE *)engine + 0xF5E1A, kSvMapnameWrite, sizeof(kSvMapnameWrite)) == 0 &&
+                       memcmp((const BYTE *)engine + 0x10C08A, kGameUiGlobalsPush, sizeof(kGameUiGlobalsPush)) == 0;
+        s_split_mapname[0] = '\0';
     }
     s_move_engine_ok = movement_engine_ok(engine);
     if (s_move_engine_ok) redirect_call(engine, 0x8E721, 0x2CC10, (void *)split_adjust_clock, "split: steady client clock");
