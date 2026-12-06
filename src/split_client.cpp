@@ -2055,8 +2055,97 @@ static void sync_split_mapname() {
     s_split_mapname[0] = '\0';
 }
 
+// ---- camera switch when a weapon is drawn ----
+// C_BaseCombatWeapon::OnDataChanged (client.dll+0x9B2C0) switches the camera for a weapon the local player has just
+// made active (client+0x9C250: lockpick and guns to first person, melee by the player's option), then runs the
+// weapon's Deploy. It acts only on an update whose state (+934h) is 2 or more while the state before that update
+// (+964h, copied in PreDataUpdate) was below 2. In Split mode the step from carried (1) to active (2) is lost on
+// many draws (the update that carries it shows +964h already at 2), and the lockpick then comes up while the
+// camera stays in third person, so the first-person hands are hidden. The call in OnDataChanged is redirected
+// through split_weapon_camera so each frame knows whether the game made it; when the local player's active weapon
+// became active since the last frame without it, the same steps run here.
+typedef void(__thiscall *WeaponCamera_t)(BYTE *);
+static WeaponCamera_t s_weapon_camera_fn;          // client+0x9C250, set when the call in OnDataChanged is redirected
+static BYTE *volatile s_weapon_camera_called;      // weapon the game switched the camera for since the last frame
+
+static void __fastcall split_weapon_camera(BYTE *weapon) {
+    s_weapon_camera_called = weapon;
+    s_weapon_camera_fn(weapon);
+}
+
+// C_BaseCombatWeapon::OnDataChanged at client+0x9B854: mov ecx, edi; call client+0x9C250; jmp +4. The Unofficial
+// Patch's fixes module redirects the same call to its own wrapper (it remembers the camera for the holster), so
+// the call is chained: split_weapon_camera calls whatever the call reached before, the game's function or a wrapper.
+static void install_weapon_camera(HMODULE cl) {
+    static const char kWhat[] = "split: first-person hands when a weapon is drawn";
+    BYTE *at = (BYTE *)cl + 0x9B854;
+    if (!in_module_image(cl, 0x9B854, 9) || at[0] != 0x8B || at[1] != 0xCF || at[2] != 0xE8 || at[7] != 0xEB ||
+        at[8] != 0x04) {
+        log("not patched (unknown bytes): %s", kWhat);
+        return;
+    }
+    BYTE *next = at + 7;
+    BYTE *target = next + *(const int32_t *)(at + 3);
+    if (target == (BYTE *)&split_weapon_camera) return;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(target, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        log("not patched (call target not code): %s", kWhat);
+        return;
+    }
+    int32_t rel = (int32_t)((BYTE *)&split_weapon_camera - next);
+    DWORD prot;
+    if (!VirtualProtect(at + 3, 4, PAGE_EXECUTE_READWRITE, &prot)) return;
+    s_weapon_camera_fn = (WeaponCamera_t)target;
+    memcpy(at + 3, &rel, 4);
+    VirtualProtect(at + 3, 4, prot, &prot);
+    FlushInstructionCache(GetCurrentProcess(), at + 3, 4);
+    if (target != (BYTE *)cl + 0x9C250) log("%s: chained to the call's earlier hook at %p", kWhat, target);
+}
+
+static void weapon_camera_frame() {
+    static const BYTE *s_last_weapon;
+    static int s_last_state;
+    static bool s_have_last;
+    BYTE *called = s_weapon_camera_called;
+    s_weapon_camera_called = nullptr;
+    BYTE *cl = (BYTE *)s_interp_client;
+    BYTE *pl = (cl && s_weapon_camera_fn && !*(volatile int *)kSvActive) ? *(BYTE *volatile *)(cl + 0x4A0D50) : nullptr;
+    if (!pl) {
+        s_have_last = false;
+        return;
+    }
+    typedef BYTE *(__thiscall *ActiveWeapon_t)(BYTE *);
+    BYTE *weapon = ((ActiveWeapon_t)(*(void ***)pl)[148])(pl);   // C_BasePlayer::GetActiveWeapon (client+0x9B210)
+    int state = weapon ? *(const int *)(weapon + 0x934) : 0;
+    bool drawn = s_have_last && weapon && state >= 2 && (weapon != s_last_weapon || s_last_state < 2);
+    s_last_weapon = weapon;
+    s_last_state = state;
+    s_have_last = true;
+    // the game's own checks: an inventory slot (+79Ch, 255 = none); the owner is the local player as the active weapon
+    if (!drawn || called == weapon || *(const int *)(weapon + 0x79C) == 255) return;
+    int *net = (int *)(weapon + 8);   // OnDataChanged's this
+    if (net[601] != net[600]) {
+        net[600] = net[601];
+        net[602] = 0x437F0000;   // 255.0f
+    }
+    s_weapon_camera_fn(weapon);
+    if (state == 2 || state == 64) {
+        typedef void(__cdecl *WeaponHud_t)();
+        typedef void(__thiscall *Deploy_t)(BYTE *);
+        ((WeaponHud_t)(cl + 0x64BB0))();
+        ((Deploy_t)(*(void ***)weapon)[188])(weapon);
+    }
+    static int s_logged;
+    if (s_logged < 5) {
+        ++s_logged;
+        log("split: weapon %p was drawn without its camera switch; switched now", weapon);
+    }
+}
+
 // ---- once per engine frame (menu and in game), on the main thread (Host_RunFrame's Cbuf_Execute) ----
 static void __cdecl client_frame() {
+    weapon_camera_frame();
     s_frame_seen = true;
     sync_split_mapname();
     // Advance monotonic, pause-aware, hitch-clamped render clock for continuous NPC interpolation.
@@ -2364,6 +2453,7 @@ static void __cdecl client_frame() {
             static const BYTE kClTime[] = {0xDD, 0x05, 0x90, 0x48, 0x31, 0x20};
             if (npc_interp_ok && memcmp((const void *)0x2001A6B1, kClTime, sizeof(kClTime)) == 0) apply_patch(cl, npc_cycle);
             else log("not patched (unknown bytes): %s", npc_cycle.what);
+            install_weapon_camera(cl);
             // C_ItemGKeyring::ReceiveMessage bounds guard (vtable slot client+0x1E4488 -> client+0x37F0).
             static const BYTE kKeyringHead[] = {0x8B, 0x44, 0x24, 0x04, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x56, 0x8B, 0xF1, 0x8B, 0x8C, 0x24};
             static const BYTE kKeyringRem[] = {0x3C, 0x7B, 0x75, 0x40, 0xE8, 0xC1, 0x0D, 0x11, 0x00, 0x8B, 0x8E, 0x7C, 0x09, 0x00, 0x00, 0x2B};
