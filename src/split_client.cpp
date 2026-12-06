@@ -12,6 +12,7 @@
 #include "split_load_watch.h"
 #include "split_move_smooth.h"
 #include "split_player_interp.h"
+#include "split_remote_strings.h"
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -214,6 +215,79 @@ static bool is_createplayer(const std::string &cmd) {
     static const char kName[] = "createplayer";
     const size_t n = sizeof(kName) - 1;
     return _strnicmp(cmd.c_str(), kName, n) == 0 && (cmd.size() == n || cmd[n] == ' ' || cmd[n] == ';' || cmd[n] == '"');
+}
+
+// DT_Func_Dust::m_iszSpriteName (client.dll RecvProp at +0x4A2994, offset 1072) networks vampire.dll's
+// string_t as a raw 32-bit pointer. In single player both DLLs share memory; in split mode that address
+// lives in the server process, so C_Func_Dust::OnDataChanged (client.dll+0xBA9C0) either loads garbage
+// materials or crashes with 0xC0000005 in _strnicmp / strstr(".vmt"). Translate the server pointer into
+// a writable client-local interned copy via ReadProcessMemory on s_server.
+typedef void(__cdecl *RecvProxy_t)(const void *pData, void *pStruct, void *pOut);
+static RecvProxy_t s_dust_sprite_proxy_orig;
+static RemoteStringTable s_dust_strings;
+static void __cdecl split_dust_sprite_proxy(const void *pData, void *pStruct, void *pOut) {
+    if (*(volatile int *)kSvActive || !pData || !pOut) {
+        if (s_dust_sprite_proxy_orig) s_dust_sprite_proxy_orig(pData, pStruct, pOut);
+        return;
+    }
+    DWORD remote = *((const DWORD *)pData + 1);   // CRecvProxyData::m_Value.m_Int (+4)
+    HANDLE srv = s_server;
+    if (!remote || !srv) {
+        *(DWORD *)pOut = 0;
+        return;
+    }
+    bool cached = false, read_ok = false;
+    char *local = s_dust_strings.resolve(
+        s_active_gen, (uintptr_t)remote,
+        [srv](uintptr_t addr, char *dst, size_t len) -> size_t {
+            SIZE_T got = 0;
+            ReadProcessMemory(srv, (LPCVOID)addr, dst, len, &got);
+            return (size_t)got;
+        },
+        &cached, &read_ok);
+    *(char **)pOut = local;
+    if (!cached) {
+        if (!read_ok) {
+            static int s_fail_logs;
+            if (g_settings.verbose || s_fail_logs < 10) {
+                ++s_fail_logs;
+                log("split: dust sprite remote string 0x%08lx unreadable; cleared", (unsigned long)remote);
+            }
+        } else if (g_settings.verbose) {
+            log("split: dust sprite 0x%08lx -> \"%s\"", (unsigned long)remote, local ? local : "");
+        }
+    }
+}
+
+static bool install_dust_sprite_proxy(HMODULE cl) {
+    // DT_Func_Dust::m_iszSpriteName RecvProp (client+0x4A2994, offset 0x430, default Int32 proxy client+0xE1890)
+    static const BYTE kDustPropCallHead[] = {0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x04, 0x68, 0x30, 0x04, 0x00, 0x00, 0x68};
+    static const BYTE kInt32ProxyBytes[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x54, 0x24, 0x0C, 0x8B, 0x48, 0x04, 0x89, 0x0A, 0xC3};
+    DWORD dust_name_va = (DWORD)((uintptr_t)cl + 0x2B4514);
+    DWORD dust_prop_va = (DWORD)((uintptr_t)cl + 0x4A2994);
+    void *dust_orig_proxy = (BYTE *)cl + 0xE1890;
+    __try {
+        if (!in_module_image(cl, 0xBA355, 26) || !in_module_image(cl, 0xE1890, sizeof(kInt32ProxyBytes)) ||
+            !in_module_image(cl, 0x2B4514, 16) || !in_module_image(cl, 0x4A2994, 52) ||
+            memcmp((BYTE *)cl + 0xBA355, kDustPropCallHead, sizeof(kDustPropCallHead)) != 0 ||
+            memcmp((BYTE *)cl + 0xBA361, &dust_name_va, 4) != 0 ||
+            *((BYTE *)cl + 0xBA365) != 0x68 ||
+            memcmp((BYTE *)cl + 0xBA366, &dust_prop_va, 4) != 0 ||
+            memcmp(dust_orig_proxy, kInt32ProxyBytes, sizeof(kInt32ProxyBytes)) != 0 ||
+            memcmp((const char *)dust_name_va, "m_iszSpriteName", 16) != 0) {
+            return false;
+        }
+        DWORD *prop = (DWORD *)dust_prop_va;
+        if (prop[0] != dust_name_va || prop[1] != 0 || prop[10] != 0x430 ||
+            (prop[7] != (DWORD)(uintptr_t)dust_orig_proxy && prop[7] != (DWORD)(uintptr_t)split_dust_sprite_proxy)) {
+            return false;
+        }
+        s_dust_sprite_proxy_orig = (RecvProxy_t)dust_orig_proxy;
+        patch_vtable((void **)&prop[7], 0, (void *)split_dust_sprite_proxy);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // The server's main loop sends "memx:alive" once a second (split_server.cpp). A server process that still
@@ -1336,6 +1410,7 @@ static void reset_player_movement();
 static const uintptr_t kStaticProps = 0x2129EDC0;
 static void __cdecl split_clear_state() {
     s_chargen_map = false;
+    s_dust_strings.clear_addr_cache();
     reset_npc_interp();
     reset_player_movement();
     reset_client_pause_state();
@@ -1659,6 +1734,61 @@ static __declspec(naked) void npc_cycle_interval_thunk() {
         mov ecx, esi
         call npc_cycle_interval
         ret
+    }
+}
+
+// Doors, lifts, trains, physics objects: everything that is neither an NPC (above) nor the player.
+// C_BaseEntity::Interpolate (client.dll+0xA08F0) keeps a short history per entity (the server time of the snapshot
+// each change came in, origin, angles; added by PostDataUpdate, client+0xA0320) and shows the entity cl_interp
+// seconds in the past, between the two samples around that moment. It skips all of that in a one-player game
+// (engine client slot 51 == 1: cl.maxclients). Single player sends every entity every frame, so nothing is lost
+// there; in a split game the world sends snapshots at its own rate ([Split] server_fps) and out of step with the
+// game's frames, and a door drawn wherever the newest snapshot put it moves in uneven steps.
+// In place of that call (client+0xA0989) a split game answers "more than one player" for every entity but the view
+// model (the first-person hands, which the view code places itself). An entity that does not move keeps a single
+// sample and stays where it is; a door's knob and lock change in the same snapshots as the door and are shown at the
+// same moment as it.
+static int __fastcall split_entity_interpolates(const BYTE *ent) {
+    if (!ent || *(volatile int *)kSvActive || !s_interp_client) return 0;
+    if (*(const BYTE *const *)ent == (const BYTE *)s_interp_client + 0x22C6A4) return 0;   // C_BaseViewModel
+    return 1;
+}
+// The samples. PostDataUpdate (client.dll+0xA0470) adds one (vtable slot 69, client+0xA0320: the snapshot's time
+// at +144h, GetAbsOrigin +23Ch, GetAbsAngles +248h) only when m_flAnimTime changed. A brush entity (a door) takes the
+// snapshot's time as its m_flAnimTime on every update (slot 67, client+0xA06E0, returns 1); a model prop that does
+// not move by itself (movetype none: a sign or a knob on a door) keeps the m_flAnimTime the server sent
+// (C_BaseAnimating, client+0x93F00), which does not change, so it would get no samples and be drawn where the
+// newest snapshot put it while the door is drawn cl_interp behind, out of step with the door it rides on.
+// In place of that test (client+0xA05B2, entity in esi): a sample also when such an entity has moved.
+static void __fastcall split_post_update_history(BYTE *ent) {
+    typedef void(__thiscall *AddSample_t)(BYTE *);
+    void **vt = *(void ***)ent;
+    bool add = !(*(const float *)(ent + 0x6C) == *(const float *)(ent + 0x70));
+    if (!add && *(const int *)(ent + 0x200) != 4 && split_entity_interpolates(ent)) {
+        const float *org = (const float *)(ent + 0x23C);
+        const float *ang = (const float *)(ent + 0x248);
+        const float *newest = *(const float *const *)(ent + 0x130);   // time, origin[3], angles[3]
+        add = *(const int *)(ent + 0x13C) < 1 || !newest ||
+              newest[1] != org[0] || newest[2] != org[1] || newest[3] != org[2] ||
+              newest[4] != ang[0] || newest[5] != ang[1] || newest[6] != ang[2];
+    }
+    if (add) ((AddSample_t)vt[69])(ent);
+}
+
+// ecx = the engine client interface, esi = the entity; returns what GetMaxClients() would, or 2
+static __declspec(naked) void entity_max_clients_thunk() {
+    __asm {
+        push ecx
+        mov ecx, esi
+        call split_entity_interpolates
+        pop ecx
+        test eax, eax
+        jz game
+        mov eax, 2
+        ret
+    game:
+        mov edx, [ecx]
+        jmp dword ptr [edx + 0CCh]
     }
 }
 
@@ -2067,10 +2197,17 @@ static void __cdecl client_frame() {
             } else if (s_want_game) {
                 // the options the player changes while playing (subtitles, ...)
                 static DWORD last_sync, last_cmds_check;
+                // client.dll prepends newly registered cvars (e.g. cl_detailfade, cl_detaildist) to kCommandList
+                // on first level load; forward them immediately so server-side level scripts (setPlus/setBasic)
+                // never race ahead and send them to Python.
+                if (s_sent_commands && *(BYTE *volatile *)kCommandList != s_sent_cmd_head) {
+                    last_cmds_check = now;
+                    if (int names = send_command_names()) log("split: %d new command/variable name(s) to the server process", names);
+                }
                 if (s_synced_built && !s_server_loading && *(volatile int *)kClsState >= 3 && now - last_sync > 500) {
                     last_sync = now;
                     sync_settings();
-                    if (now - last_cmds_check > 2000 || *(BYTE **)kCommandList != s_sent_cmd_head) {
+                    if (now - last_cmds_check > 2000) {
                         last_cmds_check = now;
                         if (int names = send_command_names()) log("split: %d new command/variable name(s) to the server process", names);
                     }
@@ -2185,6 +2322,33 @@ static void __cdecl client_frame() {
             DWORD rel = (DWORD)((uintptr_t)&split_npc_interp_fraction - ((uintptr_t)cl + 0x94F62 + 5));
             memcpy(npc_interp.repl + 1, &rel, 4);
             bool npc_interp_ok = apply_patch(cl, npc_interp);
+            // C_BaseEntity::Interpolate: call [edx+0CCh] (GetMaxClients); cmp eax,1; jz (no interpolation)
+            CodePatch entity_interp = {
+                0xA0989,
+                {0xFF, 0x92, 0xCC, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x01, 0x0F, 0x84, 0x08, 0x02, 0x00, 0x00},
+                {0xE8, 0, 0, 0, 0, 0x90, 0x83, 0xF8, 0x01, 0x0F, 0x84, 0x08, 0x02, 0x00, 0x00},
+                15,
+                "split: smooth doors and other moving objects"};
+            DWORD ent_rel = (DWORD)((uintptr_t)&entity_max_clients_thunk - ((uintptr_t)cl + 0xA0989 + 5));
+            memcpy(entity_interp.repl + 1, &ent_rel, 4);
+            // PostDataUpdate: fld [edi+64h]; fcomp [edi+68h]; fnstsw ax; test ah,44h; jnp; mov eax,[esi];
+            // mov ecx,esi; call [eax+114h] (to +A05C9) -> mov ecx,esi; call split_post_update_history; jmp +A05C9
+            static const BYTE kHistoryTail[] = {0xCE, 0xFF, 0x90, 0x14, 0x01, 0x00, 0x00};   // the rest of the block
+            CodePatch entity_history = {
+                0xA05B2,
+                {0xD9, 0x47, 0x64, 0xD8, 0x5F, 0x68, 0xDF, 0xE0, 0xF6, 0xC4, 0x44, 0x7B, 0x0A, 0x8B, 0x06, 0x8B},
+                {0x8B, 0xCE, 0xE8, 0, 0, 0, 0, 0xEB, 0x0E, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90},
+                16,
+                "split: position samples for props moved by doors"};
+            DWORD hist_rel = (DWORD)((uintptr_t)&split_post_update_history - ((uintptr_t)cl + 0xA05B4 + 5));
+            memcpy(entity_history.repl + 3, &hist_rel, 4);
+            bool vm_ok = in_module_image(cl, 0x22C6A4 + 73 * 4, sizeof(void *)) &&
+                         *(const void *const *)((BYTE *)cl + 0x22C6A4 + 73 * 4) == (BYTE *)cl + 0x94F00;   // the view model's Interpolate
+            bool tail_ok = in_module_image(cl, 0xA05C2, sizeof(kHistoryTail)) &&
+                           !memcmp((BYTE *)cl + 0xA05C2, kHistoryTail, sizeof(kHistoryTail));
+            // both or neither: without the props' samples, a sign or knob would be drawn out of step with its door
+            if (vm_ok && tail_ok && apply_patch(cl, entity_history)) apply_patch(cl, entity_interp);
+            else log("not patched (unknown bytes): %s", entity_interp.what);
             // StandardBlendingRules: fld [esp+18h]; fmul [client+0x224050] (0.1); mov ecx,[esi+640h]
             CodePatch npc_cycle = {
                 0x97A11,
@@ -2239,6 +2403,11 @@ static void __cdecl client_frame() {
                 if (g_settings.verbose) log("split: Character Creation guard active");
             } else {
                 log("not patched (unknown bytes): split: Character Creation guard");
+            }
+            if (install_dust_sprite_proxy(cl)) {
+                if (g_settings.verbose) log("split: DT_Func_Dust::m_iszSpriteName proxy active");
+            } else {
+                log("not patched (unknown bytes): split: DT_Func_Dust::m_iszSpriteName proxy");
             }
         }
     }

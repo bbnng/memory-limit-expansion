@@ -14,6 +14,7 @@
 #include "split_activity_timer.h"
 #include "split_ironsights.h"
 #include "split_load_watch.h"
+#include "split_startup_text.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -400,6 +401,7 @@ static void install_display_settings_guard() {
     if (g_settings.verbose) log("server: display settings are left to the game (%d import slots)", slots);
 }
 static size_t add_game_cmds(const std::string &line);
+static void startup_text_on_pipe_line(bool gamecmds_line);
 static void release_chargen_hold(const char *why);
 static bool client_signing_on(int *seq_out = nullptr);
 static bool s_ran_frame = false;
@@ -712,6 +714,94 @@ static void restore_changelevel_if_hooked() {
     }
 }
 
+// Single-process radio-sync plugins (ant2684-fixes-adjustments.vtm, wesp-fixes.vtm SubtitlePauseRadioFix)
+// are loaded into the headless server process too and redirect three calls in vampire.dll's CPropRadio
+// (Spawn +0x22C360, Activate +0x22C50F, SetState +0x22C807). Their SetFakeSilence hook searches the local
+// engine.dll sound channels[] array for the radio's streaming MP3; because the dedicated server runs with
+// -nosound (total_channels == 0), it never finds the channel and turns SetFakeSilence(0) into
+// SetFakeSilence(1), so radios can be turned off but can never be turned back on. Restore those three
+// vampire.dll calls in the server process when all three were redirected to the same external plugin.
+static int s_radio_restores = 0;
+static char s_radio_logged[MAX_PATH] = {};
+static bool safe_write_rel32(BYTE *site, DWORD rel32) {
+    DWORD prot = 0;
+    if (!VirtualProtect(site, 4, PAGE_EXECUTE_READWRITE, &prot)) return false;
+    bool ok = false;
+    __try {
+        memcpy(site, &rel32, 4);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    VirtualProtect(site, 4, prot, &prot);
+    if (ok) FlushInstructionCache(GetCurrentProcess(), site, 4);
+    return ok;
+}
+static void restore_radio_if_hooked() {
+    if (s_radio_restores >= 10) return;
+    HMODULE vamp = GetModuleHandleW(L"vampire.dll");
+    if (!vamp || !in_module_image(vamp, 0x22C358, 0x4C0)) return;
+    BYTE *base = (BYTE *)vamp;
+    // Fast path: CPropRadio::SetState's call to CBaseEntity::SetFakeSilence (+0x22C807 -> +0x2874)
+    static const DWORD kOrigSpawnRel = 0xFFDD6FB9u;     // +0x22C360 -> +0x331E
+    static const DWORD kOrigActivateRel = 0xFFDD4D12u;  // +0x22C50F -> +0x1226
+    static const DWORD kOrigSetStateRel = 0xFFDD6068u;  // +0x22C807 -> +0x2874
+    if (base[0x22C807] != 0xE8) return;
+    DWORD cur_setstate = 0;
+    memcpy(&cur_setstate, base + 0x22C808, 4);
+    if (cur_setstate == kOrigSetStateRel) return;
+    // Verify VTMB 1.2 context bytes around all three CPropRadio call sites before touching anything.
+    static const BYTE kSpawnCtx[] = {0x74, 0x04, 0x6A, 0x01, 0xEB, 0x02, 0x6A, 0x00, 0xE8};
+    static const BYTE kActPre[] = {0x8B, 0xCE, 0xE8};
+    static const BYTE kActPost[] = {0x83, 0xBE, 0x4C, 0x07, 0x00, 0x00, 0xFF};
+    static const BYTE kSetPre[] = {0x6A, 0x01, 0x8B, 0xCE, 0xE8};
+    if (memcmp(base + 0x22C358, kSpawnCtx, sizeof(kSpawnCtx)) != 0 ||
+        memcmp(base + 0x22C50D, kActPre, sizeof(kActPre)) != 0 ||
+        memcmp(base + 0x22C514, kActPost, sizeof(kActPost)) != 0 ||
+        memcmp(base + 0x22C803, kSetPre, sizeof(kSetPre)) != 0 ||
+        base[0x22C80C] != 0xA1) {
+        return;
+    }
+    DWORD cur_spawn = 0, cur_activate = 0;
+    memcpy(&cur_spawn, base + 0x22C361, 4);
+    memcpy(&cur_activate, base + 0x22C510, 4);
+    if (cur_spawn == kOrigSpawnRel || cur_activate == kOrigActivateRel) return;
+    const void *targets[3] = {
+        base + 0x22C365 + (int32_t)cur_spawn,
+        base + 0x22C514 + (int32_t)cur_activate,
+        base + 0x22C80C + (int32_t)cur_setstate,
+    };
+    HMODULE owner = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR)targets[i], &m) || !m || m == vamp) {
+            return;
+        }
+        if (i == 0) owner = m;
+        else if (m != owner) return;
+    }
+    char modname[MAX_PATH] = "unknown";
+    char path[MAX_PATH];
+    if (GetModuleFileNameA(owner, path, MAX_PATH)) {
+        const char *slash = strrchr(path, '\\');
+        snprintf(modname, sizeof(modname), "%s", slash ? slash + 1 : path);
+    }
+    if (!_stricmp(modname, "vampire.dll") || !_stricmp(modname, "blse.vtm")) return;
+    bool ok1 = safe_write_rel32(base + 0x22C361, kOrigSpawnRel);
+    bool ok2 = safe_write_rel32(base + 0x22C510, kOrigActivateRel);
+    bool ok3 = safe_write_rel32(base + 0x22C808, kOrigSetStateRel);
+    if (ok1 && ok2 && ok3) {
+        ++s_radio_restores;
+        if (_stricmp(s_radio_logged, modname) != 0) {
+            snprintf(s_radio_logged, sizeof(s_radio_logged), "%s", modname);
+            log("server: restored CPropRadio hooks in vampire.dll (were hooked by %s; single-process radio sync cannot see the game process's sound channels)", modname);
+        }
+        if (s_radio_restores == 10)
+            log("server: CPropRadio hooks kept being re-hooked by %s; stopping restore retries", modname);
+    }
+}
+
 // ---- the world's skill values, for the game ----
 // The world's difficulty settings, sk_* (how much ammo of each kind the player can carry, damage), are
 // vampire.dll variables with the default 0. vampire.dll's CSingleplayRules constructor runs
@@ -803,6 +893,7 @@ bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn fa
     install_spew_tap();
     install_null_client();
     restore_changelevel_if_hooked();
+    restore_radio_if_hooked();
     // The Unofficial Patch loader tells its plugins when the engine loads the DLLs a game with a window
     // loads after vampire.dll (StudioRender, GameUI, the sound DLL, client.dll), and BLSE installs its game
     // hooks (game events, level changes, game frames, its console commands) at those calls. A dedicated
@@ -862,7 +953,9 @@ bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn fa
             size_t gamecmds_total = 0;
             bool got_gamecmds = false;
             for (std::string &c : cmds) {
-                if (c.rfind("memx:gamecmds ", 0) == 0) {
+                const bool gamecmds_line = c.rfind("memx:gamecmds ", 0) == 0;
+                startup_text_on_pipe_line(gamecmds_line);   // the startup cfg text once all the game's names are in
+                if (gamecmds_line) {
                     gamecmds_total = add_game_cmds(c);
                     got_gamecmds = true;
                     continue;
@@ -907,6 +1000,7 @@ bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn fa
         // player is). Here it is the server's map (sv.worldmodel, 0x212B0828).
         *(void *volatile *)0x20B42AEC = *(void *volatile *)0x212B0828;
         restore_changelevel_if_hooked();
+        restore_radio_if_hooked();
         tune_engine_sockets();
         s_loop_step = "a world frame (RunFrame)";
         if (!hlds->RunFrame()) break;
@@ -1259,11 +1353,47 @@ static bool chargen_holds_world() {
 }
 
 typedef int(__cdecl *PyConsole_t)(const char *);
+// Unknown text before the game's names have come (split_startup_text.h): the startup cfg files (valve.rc,
+// autoexec.cfg) that the game process runs itself. Main thread only.
+static StartupText s_startup_text;
+static bool s_game_cmds_seen;   // a "memx:gamecmds" line has come (main thread)
+static bool is_game_cmd_name(const std::string &first) {
+    AcquireSRWLockShared(&s_cmd_lock);
+    bool game = s_game_cmds.find(first) != s_game_cmds.end();
+    ReleaseSRWLockShared(&s_cmd_lock);
+    return game;
+}
+// Before the first pipe line that follows the game's names (the game sends all of them, then its settings and the
+// level command, on the one pipe in that order)
+static void release_startup_text() {
+    if (!s_startup_text.open || !s_game_cmds_seen) return;
+    int to_game = 0, to_python = 0;
+    size_t left_out = s_startup_text.left_out;
+    s_startup_text.release(
+        is_game_cmd_name,
+        [&](const std::string &line) {
+            ++to_game;
+            if (g_settings.verbose) log("server: startup config line of the game process (it ran it itself): %.120s", line.c_str());
+        },
+        [&](const std::string &line) {
+            ++to_python;
+            log("server: startup config line to Python: %.120s", line.c_str());
+            ((PyConsole_t)0x200DAB20)(line.c_str());
+        });
+    if (to_game || to_python || left_out)
+        log("server: startup config text: %d line(s) left to the game process, %d to Python%s", to_game, to_python,
+            left_out ? " (some past the first 256 left out)" : "");
+}
+// each pipe line, before it runs
+static void startup_text_on_pipe_line(bool gamecmds_line) {
+    if (gamecmds_line) s_game_cmds_seen = true;
+    else release_startup_text();
+}
+
 static int __cdecl server_unknown_text(const char *text) {
     if (!text) return ((PyConsole_t)0x200DAB20)(text);
-    std::string first;
-    for (const char *p = text; *p && *p != ' ' && *p != '\t' && *p != '"' && *p != ';' && *p != '\r' && *p != '\n' && first.size() < 64; ++p)
-        first += (char)tolower((unsigned char)*p);
+    if (s_startup_text.hold(text)) return 0;
+    std::string first = console_first_word(text);
     AcquireSRWLockShared(&s_cmd_lock);
     bool game = !first.empty() && s_game_cmds.find(first) != s_game_cmds.end();
     ReleaseSRWLockShared(&s_cmd_lock);
@@ -1597,6 +1727,9 @@ static bool client_signing_on(int *seq_out) {
 // the client's packets arrive (a client busy on its first frame sends none: split_activity_timer.h).
 static int s_snapshot_acked_spawn = -1;
 static ActivityTimer s_unacked_time;
+static bool s_usercmd_gate_active = false;
+static int s_first_usercmd_spawn = -1;
+static int s_first_usercmd_tick = 0;
 
 static void *__cdecl split_clc_delta(void *cl) {
     void *r = ((void *(__cdecl *)(void *))0x200F9900)(cl);
@@ -1616,18 +1749,43 @@ static int __cdecl split_usercmds_ready() {
     BYTE *cl = *(BYTE *volatile *)0x20B42B74;   // host_client
     if (!cl || !*(volatile int *)(cl + 12)) {   // !client->active
         s_snapshot_acked_spawn = -1;
+        s_first_usercmd_spawn = -1;
         s_unacked_time.reset();
         return 0;
     }
     if (chargen_holds_world()) return 0;
     int spawn = *(volatile int *)0x212AF1D0;    // svs.spawncount
-    if (s_snapshot_acked_spawn == spawn) return 1;
+    if (s_snapshot_acked_spawn == spawn) {
+        if (s_first_usercmd_spawn != spawn) {
+            s_first_usercmd_spawn = spawn;
+            s_first_usercmd_tick = *(volatile int *)0x212AF2E4;
+        }
+        return 1;
+    }
     if (s_unacked_time.packet(spawn, GetTickCount()) >= 5000) {
         log("server: no acknowledged full update in 5 s of client packets (spawn %d); allowing usercmds", spawn);
         s_snapshot_acked_spawn = spawn;
+        s_first_usercmd_spawn = spawn;
+        s_first_usercmd_tick = *(volatile int *)0x212AF2E4;
         return 1;
     }
     return 0;
+}
+
+// Because SV_ProcessUsercmds is held until the client's first full update is acknowledged, CBasePlayer::
+// UpdateClientData calls IVEngineServer::SetSaveDisabled(0) before the player's first PlayerRunCommand ->
+// Physics_TouchTriggers has run. On maps that start with a spawn-point cutscene trigger_once (e.g.
+// sp_theatre after Character Creation), that fires CSaveRestore's pending changelevel autosave before
+// CreateControllerNPC disables saving, and g_flLastAutosaveTime + autosave_time_delay (300 s) then
+// suppresses the real autosave in sp_tutorial_1. Hold pending autosaves until 3 server physics ticks have
+// elapsed after the first non-ignored usercmd on this level so spawn triggers and 0-delay EventQueue
+// outputs have executed.
+static bool autosave_world_settled() {
+    if (!s_usercmd_gate_active) return true;
+    if (!*(volatile int *)0x212B0754) return false;       // sv.active
+    int spawn = *(volatile int *)0x212AF1D0;              // svs.spawncount
+    if (s_snapshot_acked_spawn != spawn || s_first_usercmd_spawn != spawn) return false;
+    return (*(volatile int *)0x212AF2E4 - s_first_usercmd_tick) >= 3;
 }
 
 // ---- reliable dialogue voice and string-table ordering ----
@@ -1847,6 +2005,24 @@ static int __fastcall save_game_slot_split(void *self, void *, const char *name,
 }
 static int __fastcall restore_client_state_none(void *, void *, int, int) { return 1; }     // slot 17
 
+// CSaveRestore::SetSaveDisabled (slot 19, engine.dll 0x20095420) and CanSave (slot 20, engine.dll 0x20095390):
+// keep m_bAutosavePending (+88) intact until autosave_world_settled() is true.
+typedef void(__fastcall *SetSaveDisabled_t)(void *self, void *, int reason);
+typedef int(__fastcall *CanSave_t)(void *self, void *);
+static SetSaveDisabled_t s_set_save_disabled;
+static CanSave_t s_can_save;
+static void __fastcall set_save_disabled_split(void *self, void *, int reason) {
+    if (reason == 0 && !autosave_world_settled()) {
+        *(int *)((BYTE *)self + 84) = 0;
+        return;
+    }
+    if (s_set_save_disabled) s_set_save_disabled(self, nullptr, reason);
+}
+static int __fastcall can_save_split(void *self, void *) {
+    if (!autosave_world_settled()) return 0;
+    return s_can_save ? s_can_save(self, nullptr) : 0;
+}
+
 // call rel32 at engine+rva, from the expected target to fn
 bool redirect_call(HMODULE mod, DWORD rva, DWORD expect_target_rva, void *fn, const char *what) {
     if (!in_module_image(mod, rva, 5)) {
@@ -2040,10 +2216,22 @@ void on_engine_mapped(HMODULE engine) {
             patch_matches(engine, usercmd_gate) &&
             (*clc_delta_slot == (void *)0x200F9900 || *clc_delta_slot == (void *)split_clc_delta)) {
             s_snapshot_acked_spawn = -1;
+            s_first_usercmd_spawn = -1;
             s_unacked_time.reset();
             patch_vtable(clc_delta_slot, 0, (void *)split_clc_delta);
             if (*clc_delta_slot == (void *)split_clc_delta) {
                 apply_patch(engine, usercmd_gate);
+                s_usercmd_gate_active = true;
+                if (in_module_image(engine, 0x174B3C, 88) &&
+                    (vt_sr[19] == (void *)0x20095420 || vt_sr[19] == (void *)set_save_disabled_split) &&
+                    (vt_sr[20] == (void *)0x20095390 || vt_sr[20] == (void *)can_save_split)) {
+                    s_set_save_disabled = (SetSaveDisabled_t)0x20095420;
+                    s_can_save = (CanSave_t)0x20095390;
+                    patch_vtable(vt_sr, 19, (void *)set_save_disabled_split);
+                    patch_vtable(vt_sr, 20, (void *)can_save_split);
+                } else {
+                    log("server: not patched (unknown vtable entry): autosave settle guard");
+                }
             } else {
                 log("not patched (could not hook clc_delta): %s", usercmd_gate.what);
             }
