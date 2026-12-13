@@ -84,6 +84,15 @@ Known limitations of the experimental split mode:
   game process, though transient client-only visual effects are not saved.
 - A small number of client-only cvars set directly by `vampire.dll` (such as `r_cloth` and
   `r_shadows`) do not propagate across processes.
+- Trainers and memory editors (WeMod, FLiNG, Cheat Engine tables) have no effect. They attach to the
+  `Vampire.exe` with the window, but health, blood, money, experience and ammo are kept and changed by
+  `vampire.dll` in the windowless server `Vampire.exe`. The game process holds an idle copy of
+  `vampire.dll` and only display copies of those values, which the next update from the server
+  overwrites. To use a trainer, set `[Split] enabled = 0`: Direct3D 9Ex offloading and the bigger
+  engine hunk still work in one process.
+- If the server process cannot start (for example when `Bin/shaderapiempty.dll` is missing, or the
+  shader API cannot read the graphics card), the game runs as one process for the rest of the session
+  and says why in the console and in `memory_expansion_server.log`.
 
 ### 4. Diagnostics
 

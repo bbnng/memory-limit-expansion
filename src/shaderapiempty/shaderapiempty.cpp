@@ -11,8 +11,12 @@
 //                                    capabilities but creates no device), so materials pick the same
 //                                    shader fallbacks on the server as in the game
 //   ShaderShadow009                  does nothing
-// No Direct3D device, no textures and no vertex buffers exist in the server process.
+// No Direct3D device, no textures and no vertex buffers exist in the server process. When the shader API
+// cannot start, ShaderApiEmptyFailure says why (the server process logs it).
 #include <windows.h>
+#include <d3d9.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 typedef void *(__cdecl *CreateInterfaceFn)(const char *name, int *ret);
 
@@ -38,24 +42,76 @@ static __declspec(naked) void plat_float_time() {
     __asm { jmp plat_float_time_impl }
 }
 
+// Why the shader API did not start, for the server's log (ShaderApiEmptyFailure); "" while nothing failed.
+static char g_failure[400];
+static void fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(g_failure, sizeof(g_failure), _TRUNCATE, fmt, ap);
+    va_end(ap);
+}
+
 static bool load_real() {
     if (g_real) return g_real_api && g_real_hw;
     char path[MAX_PATH + 32];
     HMODULE self = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&load_real, &self) || !self)
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&load_real, &self) || !self) {
+        fail("shaderapiempty.dll could not find its own folder");
         return false;
+    }
     DWORD len = GetModuleFileNameA(self, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return false;
+    if (len == 0 || len >= MAX_PATH) {
+        fail("shaderapiempty.dll could not find its own folder");
+        return false;
+    }
     char *slash = strrchr(path, '\\');
     char *dst = slash ? slash + 1 : path;
     strcpy_s(dst, sizeof(path) - (size_t)(dst - path), "shaderapidx9.dll");
     g_real = LoadLibraryA(path);
-    if (!g_real) return false;
+    if (!g_real) {
+        fail("Bin\\shaderapidx9.dll could not be loaded (Windows error %lu)", GetLastError());
+        return false;
+    }
     auto ci = (CreateInterfaceFn)GetProcAddress(g_real, "CreateInterface");
-    if (!ci) return false;
+    if (!ci) {
+        fail("Bin\\shaderapidx9.dll has no CreateInterface");
+        return false;
+    }
     g_real_api = ci("ShaderApi027", nullptr);
     g_real_hw = ci("MaterialSystemHardwareConfig010", nullptr);
+    if (!g_real_api || !g_real_hw) fail("Bin\\shaderapidx9.dll is not the game's version 1.2 (no ShaderApi027 or MaterialSystemHardwareConfig010)");
     return g_real_api && g_real_hw;
+}
+
+// shaderapidx9's Init failed: repeat the Direct3D calls it makes (Direct3DCreate9 with its SDK version 31,
+// GetAdapterCount, GetAdapterIdentifier, GetDeviceCaps) and note the first that fails, with the d3d9.dll in use
+// (a d3d9.dll in the game's folder replaces Windows' own).
+static void explain_init_failure(int adapter, int flags) {
+    HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+    char where[MAX_PATH] = "not loaded";
+    if (d3d9 && !GetModuleFileNameA(d3d9, where, MAX_PATH)) strcpy_s(where, "unknown");
+    typedef IDirect3D9 *(WINAPI * Create_t)(UINT);
+    auto create = d3d9 ? (Create_t)GetProcAddress(d3d9, "Direct3DCreate9") : nullptr;
+    IDirect3D9 *d3d = create ? create(31) : nullptr;
+    if (!d3d) {
+        fail("Direct3DCreate9 failed; d3d9.dll: %s", where);
+        return;
+    }
+    UINT count = d3d->GetAdapterCount();
+    UINT index = adapter >= 0 && (UINT)adapter < count ? (UINT)adapter : 0;
+    D3DADAPTER_IDENTIFIER9 id;
+    D3DCAPS9 caps;
+    D3DDEVTYPE type = (flags & 4) ? D3DDEVTYPE_REF : D3DDEVTYPE_HAL;
+    HRESULT hr;
+    if (!count)
+        fail("Direct3D reports no graphics adapter; d3d9.dll: %s", where);
+    else if (FAILED(hr = d3d->GetAdapterIdentifier(index, 0, &id)))
+        fail("Direct3D could not identify adapter %u (0x%08lX); d3d9.dll: %s", index, (unsigned long)hr, where);
+    else if (FAILED(hr = d3d->GetDeviceCaps(index, type, &caps)))
+        fail("Direct3D could not read the capabilities of adapter %u, %s (0x%08lX); d3d9.dll: %s", index, id.Description, (unsigned long)hr, where);
+    else
+        fail("shaderapidx9.dll's Init failed on adapter %u, %s; d3d9.dll: %s", index, id.Description, where);
+    d3d->Release();
 }
 
 // IShaderAPI::Init(util, ?, adapter, flags, factory), thiscall: called as __fastcall with ecx = this
@@ -65,7 +121,13 @@ static bool __fastcall api_init(void *, void *, void *util, int a3, int adapter,
     if (!load_real()) return false;
     // shaderapidx9's Init only creates IDirect3D9 and reads the adapter's capabilities
     Init_t real_init = (Init_t)(*(void ***)g_real_api)[59];
-    return real_init(g_real_api, nullptr, util, a3, adapter, flags, factory);
+    if (real_init(g_real_api, nullptr, util, a3, adapter, flags, factory)) return true;
+    explain_init_failure(adapter, flags);
+    return false;
+}
+
+extern "C" __declspec(dllexport) const char *__cdecl ShaderApiEmptyFailure() {
+    return g_failure;
 }
 
 #include "stubs.inc"

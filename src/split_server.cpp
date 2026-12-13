@@ -17,6 +17,7 @@
 #include "split_startup_text.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -173,6 +174,7 @@ static DWORD WINAPI pipe_thread(void *) {
 
 static void install_spew_tap();
 static bool status_write(const char *text);
+__declspec(noreturn) static void server_fatal(const char *text);
 
 // ---- the main loop's progress ----
 // The game process sees the world only through this process's snapshots and stdout. The main loop sends
@@ -650,6 +652,62 @@ static void check_load_watch(HMODULE engine) {
     if (!s_load_watch_ok) log("server: failed level commands are not reported (unknown engine code)");
 }
 
+// BLSE is found by what it is, not by its file name: a renamed copy (zzz_blse.vtm, blse-0.7.vtm) must still
+// get its game hooks in this process and keep its own hooks below. It is the loader plugin that exports
+// loaded_gameui and has "blse" in its file name or BLSE's name in its image (only blse.vtm has that text).
+static bool image_has_text(HMODULE mod, const char *text) {
+    const size_t len = strlen(text);
+    __try {
+        auto dos = (const IMAGE_DOS_HEADER *)mod;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x100000) return false;
+        auto nt = (const IMAGE_NT_HEADERS *)((const BYTE *)mod + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+            // read-only data only (where string constants live)
+            if ((sec->Characteristics & (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) !=
+                IMAGE_SCN_CNT_INITIALIZED_DATA)
+                continue;
+            const DWORD size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+            if (size < len || !in_module_image(mod, sec->VirtualAddress, size)) continue;
+            const BYTE *p = (const BYTE *)mod + sec->VirtualAddress;
+            for (DWORD k = 0; k + len <= size; ++k)
+                if (p[k] == (BYTE)text[0] && memcmp(p + k, text, len) == 0) return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+static bool is_blse_module(HMODULE mod) {
+    if (!mod || !GetProcAddress(mod, "loaded_gameui")) return false;
+    char path[MAX_PATH];
+    if (GetModuleFileNameA(mod, path, MAX_PATH)) {
+        const char *base = strrchr(path, '\\');
+        char name[MAX_PATH];
+        snprintf(name, sizeof(name), "%s", base ? base + 1 : path);
+        for (char *c = name; *c; ++c) *c = (char)tolower((unsigned char)*c);
+        if (strstr(name, "blse")) return true;
+    }
+    return image_has_text(mod, "Bloodlines Script Extender");
+}
+// The loader has loaded every plugin before the server starts, so one search is enough.
+static HMODULE find_blse() {
+    static bool searched = false;
+    static HMODULE blse = nullptr;
+    if (searched) return blse;
+    searched = true;
+    HMODULE named = GetModuleHandleW(L"blse.vtm");
+    if (is_blse_module(named)) return blse = named;
+    HMODULE mods[512];
+    DWORD needed = 0;
+    typedef BOOL(WINAPI * EnumMods_t)(HANDLE, HMODULE *, DWORD, LPDWORD);
+    auto enum_mods = (EnumMods_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcessModules");
+    if (!enum_mods || !enum_mods(GetCurrentProcess(), mods, sizeof(mods), &needed)) return nullptr;
+    for (DWORD m = 0; m < needed / sizeof(HMODULE) && m < 512; ++m)
+        if (is_blse_module(mods[m])) return blse = mods[m];
+    return nullptr;
+}
+
 // Client-side level-transition plugins (e.g. CaineWorld) are loaded into the headless server process
 // too by the UP loader and hook IVEngineServer::ChangeLevel (VEngineServer014 slot 9, engine+0x186EA0),
 // deferring the transition until Present() finishes a fade. Present() never runs in a dedicated server,
@@ -701,7 +759,7 @@ static void restore_changelevel_if_hooked() {
             const char *base = strrchr(path, '\\');
             snprintf(modname, sizeof(modname), "%s", base ? base + 1 : path);
         }
-        if (!_stricmp(modname, "engine.dll") || !_stricmp(modname, "blse.vtm")) return;
+        if (!_stricmp(modname, "engine.dll") || mod == find_blse()) return;
     }
     if (safe_restore_slot(s_changelevel_slot, s_changelevel_orig)) {
         ++s_changelevel_restores;
@@ -787,7 +845,7 @@ static void restore_radio_if_hooked() {
         const char *slash = strrchr(path, '\\');
         snprintf(modname, sizeof(modname), "%s", slash ? slash + 1 : path);
     }
-    if (!_stricmp(modname, "vampire.dll") || !_stricmp(modname, "blse.vtm")) return;
+    if (!_stricmp(modname, "vampire.dll") || owner == find_blse()) return;
     bool ok1 = safe_write_rel32(base + 0x22C361, kOrigSpawnRel);
     bool ok2 = safe_write_rel32(base + 0x22C510, kOrigActivateRel);
     bool ok3 = safe_write_rel32(base + 0x22C808, kOrigSetStateRel);
@@ -859,6 +917,47 @@ static void *__cdecl server_factory(const char *name, int *ret) {
     return s_launcher_factory(name, ret);
 }
 
+// The material system loads the shader API by its bare name ("shaderapiempty", Shader_Init), which Windows
+// finds through the PATH the launcher starts with Bin\. Loaded here first from engine.dll's own folder, that
+// name means this file whatever PATH or the current folder hold; a missing or blocked file ends the server
+// process with that reason before the engine starts.
+static void load_shader_api() {
+    // A d3d9.dll wrapper in the game folder (ReShade, DXVK, ENB, ...) is for the game window, not this
+    // windowless server process. Pre-loading Windows' own d3d9.dll lets shaderapidx9.dll read the
+    // graphics card's capabilities without loading a wrapper that may fail or crash without a window.
+    if (!GetModuleHandleW(L"d3d9.dll")) {
+        wchar_t sys_d3d9[MAX_PATH + 16];
+        UINT n = GetSystemDirectoryW(sys_d3d9, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            wcscpy_s(sys_d3d9 + n, _countof(sys_d3d9) - n, sys_d3d9[n - 1] == L'\\' ? L"d3d9.dll" : L"\\d3d9.dll");
+            if (LoadLibraryW(sys_d3d9) && g_settings.verbose) log("server: pre-loaded system d3d9.dll (%ls)", sys_d3d9);
+        }
+    }
+    wchar_t path[MAX_PATH + 32];
+    HMODULE engine = GetModuleHandleW(L"engine.dll");
+    DWORD len = engine ? GetModuleFileNameW(engine, path, MAX_PATH) : 0;
+    wchar_t *slash = len && len < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+    if (!slash) {
+        log("server: shader API: engine.dll's folder is unknown; the engine finds shaderapiempty.dll itself");
+        return;
+    }
+    wcscpy_s(slash + 1, _countof(path) - (size_t)(slash + 1 - path), L"shaderapiempty.dll");
+    HMODULE api = LoadLibraryW(path);
+    if (!api) {
+        DWORD err = GetLastError();
+        char msg[300];
+        if (err == ERROR_MOD_NOT_FOUND || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            snprintf(msg, sizeof(msg), "Bin\\shaderapiempty.dll is missing; copy it from the Memory Expansion download into the game's Bin folder");
+        else if (err == ERROR_VIRUS_INFECTED || err == ERROR_VIRUS_DELETED)
+            snprintf(msg, sizeof(msg), "Bin\\shaderapiempty.dll was blocked by an antivirus program (Windows error %lu)", err);
+        else
+            snprintf(msg, sizeof(msg), "Bin\\shaderapiempty.dll could not be loaded (Windows error %lu)", err);
+        server_fatal(msg);
+    }
+    if (!GetProcAddress(api, "CreateInterface")) server_fatal("Bin\\shaderapiempty.dll is not the one from Memory Expansion (no CreateInterface)");
+    log("server: shader API: %ls", path);
+}
+
 bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn factory) {
     s_launcher_factory = factory;
     auto hlds = (IDedicatedServerAPI *)s_engine_ci("VENGINE_HLDS_API_VERSION001", nullptr);
@@ -868,10 +967,9 @@ bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn fa
     }
     log("server: starting the dedicated server (basedir %s)%s", basedir, s_stdout ? "; status to stdout" : "");
     s_saveclient_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    load_shader_api();
     if (!hlds->ModInit(basedir, cmdline, server_factory)) {
-        log("server: ModInit failed");
-        if (s_saveclient_done) { CloseHandle(s_saveclient_done); s_saveclient_done = nullptr; }
-        return false;
+        server_fatal("the dedicated server did not start (ModInit failed)");
     }
     // Single player has no network timeout; raise sv_timeout so slow HD-texture loads, window drags,
     // or pauses on the local client never drop the player back to the menu.
@@ -898,9 +996,12 @@ bool LauncherAPI::Run(void *, char *basedir, char *cmdline, CreateInterfaceFn fa
     // loads after vampire.dll (StudioRender, GameUI, the sound DLL, client.dll), and BLSE installs its game
     // hooks (game events, level changes, game frames, its console commands) at those calls. A dedicated
     // server loads none of them: give BLSE the call for GameUI, which installs only those hooks.
-    if (HMODULE blse = GetModuleHandleW(L"blse.vtm")) {
+    if (HMODULE blse = find_blse()) {
         if (auto loaded_gameui = (void(__cdecl *)())GetProcAddress(blse, "loaded_gameui")) {
-            log("server: BLSE: installing its game hooks");
+            char path[MAX_PATH] = "?";
+            GetModuleFileNameA(blse, path, MAX_PATH);
+            const char *base = strrchr(path, '\\');
+            log("server: BLSE (%s): installing its game hooks", base ? base + 1 : path);
             loaded_gameui();
         }
     }
@@ -1489,6 +1590,7 @@ static std::string s_file_queue;              // server console text batched for
 static bool s_stdout_at_bol = true;           // the queue ends at a line start: memx: lines begin on a fresh line
 static bool s_out_dropped = false;            // console text was left out (the game did not read for a while)
 static HANDLE s_out_event;                    // the writer thread has text to send
+static volatile LONG s_out_writing;           // the writer thread holds taken text it has not written yet
 static const size_t kMaxConsoleQueue = 1 << 20;   // console text waits at most this much; status lines always go
 static __declspec(thread) bool s_in_tap;
 
@@ -1517,6 +1619,7 @@ static DWORD WINAPI stdout_thread(void *) {
         AcquireSRWLockExclusive(&s_out_lock);
         out.swap(s_out_queue);
         flog.swap(s_file_queue);
+        if (!out.empty() || !flog.empty()) InterlockedExchange(&s_out_writing, 1);
         ReleaseSRWLockExclusive(&s_out_lock);
         if (!flog.empty()) {
             write_console_file(flog.data(), flog.size());
@@ -1532,6 +1635,22 @@ static DWORD WINAPI stdout_thread(void *) {
             off += done;
         }
         out.clear();
+        InterlockedExchange(&s_out_writing, 0);
+    }
+}
+
+// Waits (at most timeout_ms) until the writer thread has sent everything queued so far.
+static void drain_stdout(DWORD timeout_ms) {
+    if (!s_out_event) return;
+    SetEvent(s_out_event);
+    DWORD start = GetTickCount();
+    for (;;) {
+        AcquireSRWLockShared(&s_out_lock);
+        bool empty = s_out_queue.empty() && s_file_queue.empty();
+        ReleaseSRWLockShared(&s_out_lock);
+        if (empty && !s_out_writing) return;
+        if (GetTickCount() - start >= timeout_ms) return;
+        Sleep(10);
     }
 }
 
@@ -1613,16 +1732,43 @@ static int __cdecl server_print(const char *text) {   // Sys_Printf's printf
     if (!s_in_tap) console_write(text);
     return (int)strlen(text);
 }
-// Sys_Error (engine.dll 0x200FA2B0) in a dedicated server prints its message with printf("%s\n", text)
-// (0x200FA31A), which reaches no console, and then crashes on the missing game window (0x200FA336) before
-// its message box: without this the reason a server process ended is lost.
-static int __cdecl server_fatal_print(const char *, const char *text) {
-    if (!text) return 0;
-    log("server: engine error: %s", text);
-    console_write("Engine error: ");
-    console_write(text);
+// The server process cannot go on. The reason goes to memory_expansion_server.log, to the game's console and,
+// as "memx:fatal", to the game (split_client.cpp), which then runs the world itself; then the process ends.
+__declspec(noreturn) static void server_fatal(const char *text) {
+    char msg[600];
+    size_t n = 0;
+    for (const char *p = text ? text : ""; *p && n + 1 < sizeof(msg); ++p) msg[n++] = (*p == '\r' || *p == '\n' || *p == '\t') ? ' ' : *p;
+    while (n && msg[n - 1] == ' ') --n;
+    msg[n] = 0;
+    log("server: fatal: %s", msg);
+    console_write("Memory Expansion: the server process stops: ");
+    console_write(msg);
     console_write("\n");
-    return (int)strlen(text);
+    char line[640];
+    snprintf(line, sizeof(line), "memx:fatal %s\n", msg);
+    status_write(line);
+    drain_stdout(2000);
+    TerminateProcess(GetCurrentProcess(), 1);
+    ExitProcess(1);
+}
+// Why the shader API did not start, as shaderapiempty.dll noted it ("": no note).
+static const char *shader_api_failure() {
+    HMODULE m = GetModuleHandleW(L"shaderapiempty.dll");
+    auto fn = m ? (const char *(__cdecl *)())GetProcAddress(m, "ShaderApiEmptyFailure") : nullptr;
+    const char *r = fn ? fn() : nullptr;
+    return r ? r : "";
+}
+// Sys_Error (engine.dll 0x200FA2B0) prints its message with printf("%s\n", text) (0x200FA31A) once the engine
+// runs as a dedicated server and with Sys_Printf (0x200FA32B) before that (ModInit), and then crashes on
+// the missing game window (0x200FA336) before its message box and exit(1). Both prints come here, which
+// ends the process with the message instead.
+static int __cdecl server_fatal_print(const char *, const char *text) {
+    char head[400], msg[600];
+    strncpy_s(head, text ? text : "", _TRUNCATE);
+    for (size_t n = strlen(head); n && (head[n - 1] == '\n' || head[n - 1] == '\r' || head[n - 1] == ' '); --n) head[n - 1] = 0;
+    const char *why = !strncmp(head, "Unable to init shader system", 28) ? shader_api_failure() : "";
+    snprintf(msg, sizeof(msg), "engine error: %s%s%s", head, *why ? " - " : "", why);
+    server_fatal(msg);
 }
 typedef void(__cdecl *SysPrintf_t)(const char *fmt, ...);
 static SysPrintf_t s_sys_printf;   // engine.dll 0x200FA380
@@ -2241,8 +2387,9 @@ void on_engine_mapped(HMODULE engine) {
     }
     // Sys_Printf: call _printf (engine+0x164458) -> server_print
     redirect_call(engine, 0xFA3E3, 0x164458, (void *)server_print, "Sys_Printf output");
-    // Sys_Error: call _printf (0x200FA31A) -> server_fatal_print
+    // Sys_Error: call _printf (0x200FA31A) and call Sys_Printf (0x200FA32B) -> server_fatal_print
     redirect_call(engine, 0xFA31A, 0x164458, (void *)server_fatal_print, "Sys_Error message");
+    redirect_call(engine, 0xFA32B, 0xFA380, (void *)server_fatal_print, "Sys_Error message before ModInit");
 
     check_load_watch(engine);
     check_server_pause_addrs(engine);

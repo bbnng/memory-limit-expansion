@@ -80,6 +80,7 @@ struct ServerConn {
     CRITICAL_SECTION cs;
     std::vector<std::string> queue;
     volatile LONG ref;
+    volatile LONG out_done;    // server_output_thread has read the last of stdout
 };
 
 static void conn_release(ServerConn *c) {
@@ -140,7 +141,10 @@ static bool s_preload_ok;                       // split_free_world hook verifie
 static bool s_pause_addrs_ok;                   // engine.dll cl.paused / v_pause_count / setpause_count / v_paused_flag verified
 static bool s_mapname_ok;                       // engine.dll gpGlobals->mapname (0x212AF2F0) and cl.levelname (0x20315BB0) verified
 static char s_split_mapname[64];                // short map name pointed to by gpGlobals->mapname for GameUI manual save prefill
-static volatile bool s_split_fallback;          // permanent fallback to single player after restart limit
+static volatile bool s_split_fallback;          // permanent fallback to single player (restart limit, failed start)
+static std::atomic<bool> s_startup_failed{false};   // the current server process ended before its main loop ran
+static std::string s_server_fatal;              // its "memx:fatal" reason (s_cs)
+static std::string s_last_level_line;           // the last "map"/"load" sent to the server (main thread)
 static int s_restarts;                          // server restarts since last long healthy period
 static DWORD s_healthy_since;                   // GetTickCount() when current healthy server play began
 static HMODULE s_interp_client;                 // client.dll already patched for local/NPC interpolation
@@ -445,6 +449,11 @@ static void handle_server_line(const ServerConn *conn, const std::string &line, 
         if (line == "memx:alive") {
             s_alive_tick = GetTickCount();
             InterlockedExchange(&s_alive_seen, 1);
+        } else if (line.rfind("memx:fatal ", 0) == 0) {
+            log("split: server: %s", line.c_str());
+            EnterCriticalSection(&s_cs);
+            s_server_fatal.assign(line, 11, 400);
+            LeaveCriticalSection(&s_cs);
         } else if (line.rfind("memx:loadfailed ", 0) == 0) {
             s_load_failed_id.store(atol(line.c_str() + 16), std::memory_order_release);
             log("split: server: %s", line.c_str());
@@ -563,6 +572,7 @@ static DWORD WINAPI server_output_thread(void *arg) {
         }
     }
     if (!line.empty()) handle_server_line(conn, line, false);
+    InterlockedExchange(&conn->out_done, 1);
     CloseHandle(pipe);
     log("split: the server process's output has ended");
     conn_release(conn);
@@ -614,7 +624,12 @@ static DWORD WINAPI server_input_thread(void *arg) {
     }
     if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
     CloseHandle(conn->proc);
-    if (conn->gen == s_active_gen) s_server_dead.store(true, std::memory_order_release);
+    if (conn->gen == s_active_gen) {
+        // its last lines ("memx:alive", "memx:fatal") may still be in the pipe
+        for (int i = 0; i < 50 && !conn->out_done; ++i) Sleep(10);
+        if (!s_alive_seen) s_startup_failed.store(true, std::memory_order_release);
+        s_server_dead.store(true, std::memory_order_release);
+    }
     log("split: the server process has ended");
     conn_release(conn);
     return 0;
@@ -640,6 +655,10 @@ static bool start_server() {
     s_sent_cmd_head = nullptr;
     s_sent_cmd_set.clear();
     s_server_dead.store(false, std::memory_order_release);
+    s_startup_failed.store(false, std::memory_order_release);
+    EnterCriticalSection(&s_cs);
+    s_server_fatal.clear();
+    LeaveCriticalSection(&s_cs);
     forget_sent_settings();   // a new server process has every default again
     wchar_t exe[MAX_PATH];
     if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
@@ -856,10 +875,28 @@ static void connect_to_server() {
     Cbuf_AddText(cmd);
 }
 
+// A server process that ended before its main loop ever ran (a missing file, a shader API that cannot read the
+// graphics card, ...) fails the same way every time: the game runs the world itself for the rest of the session.
+static void fall_back_after_failed_start() {
+    if (s_split_fallback) return;
+    s_split_fallback = true;
+    EnterCriticalSection(&s_cs);
+    std::string why = s_server_fatal;
+    LeaveCriticalSection(&s_cs);
+    if (why.empty()) why = "it ended before its first frame; see memory_expansion_server.log";
+    log("split: the server process could not start (%s); the game runs as one process for this session", why.c_str());
+    Con_Printf("Memory Expansion: the server process could not start: %s\n", why.c_str());
+    Con_Printf("Memory Expansion: the game runs as one process until it is restarted\n");
+}
+
 // A server that has ended (crashed) is replaced when the player next starts or loads a game; after three
-// failures the game runs its server itself, as without the split.
+// failures, or one that could not start at all, the game runs its server itself, as without the split.
 static bool ensure_server() {
     if (s_split_fallback) return false;
+    if (s_startup_failed.load(std::memory_order_acquire) && !server_usable()) {
+        fall_back_after_failed_start();
+        return false;
+    }
     // a server that runs but has not gone round its main loop for a while gets no more work
     DWORD quiet = server_quiet_ms();
     DWORD limit = s_alive_seen ? (s_server_loading ? kStuckLoadingMs : 10000) : kStuckStartupMs;
@@ -1230,6 +1267,7 @@ static void start_on_server(const char *verb) {
     Con_Printf("Memory Expansion: the server process runs \"%s\"\n", line.c_str());
     bool starts = map[0] || save_exists(Cmd_Argv(1));
     if (starts) {
+        s_last_level_line = line;
         s_want_game = true;
         InterlockedExchange(&s_server_loading, 1);
         s_preloaded_map.clear();
@@ -2268,8 +2306,17 @@ static void __cdecl client_frame() {
             // If the server died mid-load, mid-save, or mid-game, drop cleanly back to the menu so a modal
             // loading screen cannot soft-lock forever; the next New Game or Load restarts the server.
             if (dead) {
-                log("split: server process ended while a game was active; returning to menu");
-                Con_Printf("Memory Expansion: the server process stopped; load a save or start a new game to restart it\n");
+                // a server that could not start: the level the player waits for starts in this process instead
+                const bool failed_start = s_startup_failed.load(std::memory_order_acquire) && !server_usable();
+                const bool rerun = failed_start && s_load_expects_level && *(volatile int *)kClsState < 4 && !s_last_level_line.empty();
+                if (failed_start) {
+                    fall_back_after_failed_start();
+                    if (rerun) log("split: server process ended before it ran; \"%s\" runs in this process", s_last_level_line.c_str());
+                    else log("split: server process ended before it ran; returning to menu");
+                } else {
+                    log("split: server process ended while a game was active; returning to menu");
+                    Con_Printf("Memory Expansion: the server process stopped; load a save or start a new game to restart it\n");
+                }
                 close_dialog_window();
                 s_want_game = false;
                 s_ready_for_connect = false;
@@ -2281,8 +2328,16 @@ static void __cdecl client_frame() {
                 s_infobar_msgs.clear();
                 s_pending_work.fetch_and(~30u, std::memory_order_release);
                 LeaveCriticalSection(&s_cs);
-                // back to the menu, with the console open so the message above is seen
-                Cbuf_AddText("disconnect\ntoggleconsole\n");
+                if (rerun) {
+                    // "disconnect" takes the loading screen down; the same command then runs here (ensure_server
+                    // refuses from now on, so the engine's own command runs)
+                    Cbuf_AddText(("disconnect\n" + s_last_level_line + "\n").c_str());
+                } else {
+                    // back to the menu, with the console open so the message above is seen
+                    Cbuf_AddText("disconnect\ntoggleconsole\n");
+                }
+                s_load_expects_level = false;
+                s_last_level_line.clear();
             } else if (s_want_game) {
                 // the options the player changes while playing (subtitles, ...)
                 static DWORD last_sync, last_cmds_check;
@@ -2517,6 +2572,26 @@ static bool read_ptr_safe(uintptr_t addr, void **out) {
     }
 }
 
+// The server process draws nothing: it needs shaderapiempty.dll (which comes with Memory Expansion) and the
+// game's shaderapidx9.dll next to engine.dll in Bin\. Without either it could only fail to start.
+static bool server_files_present() {
+    wchar_t path[MAX_PATH + 32];
+    HMODULE engine = GetModuleHandleW(L"engine.dll");
+    DWORD len = engine ? GetModuleFileNameW(engine, path, MAX_PATH) : 0;
+    wchar_t *slash = len && len < MAX_PATH ? wcsrchr(path, L'\\') : nullptr;
+    if (!slash) return true;   // the server process checks again and says why it stops
+    for (const wchar_t *name : {L"shaderapiempty.dll", L"shaderapidx9.dll"}) {
+        wcscpy_s(slash + 1, _countof(path) - (size_t)(slash + 1 - path), name);
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+            log("split: Bin\\%ls is missing (%ls); the game runs its server itself. %ls", name, path,
+                !wcscmp(name, L"shaderapiempty.dll") ? L"Copy it from the Memory Expansion download into the game's Bin folder to use the process split."
+                                 : L"It is one of the game's own files: reinstall or verify the game.");
+            return false;
+        }
+    }
+    return true;
+}
+
 // ConCommands are constructed while engine.dll initializes (its DllMain, which the Unofficial Patch loader
 // runs later): wait for that, start the server so it loads while the menu is up, then redirect them.
 static DWORD WINAPI setup_thread(void *) {
@@ -2540,6 +2615,10 @@ static DWORD WINAPI setup_thread(void *) {
     if (!read_ptr_safe(s_commands[0].callback_field, &cb0) || cb0 != (void *)s_commands[0].original ||
         !read_ptr_safe(s_commands[1].callback_field, &cb1) || cb1 != (void *)s_commands[1].original) {
         log("split: console commands do not match engine.dll 1.2; the game runs its server itself");
+        s_installed = false;
+        return 0;
+    }
+    if (!server_usable() && !server_files_present()) {
         s_installed = false;
         return 0;
     }
